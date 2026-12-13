@@ -1,12 +1,11 @@
 import { Module } from '@nestjs/common';
 import { AdminService } from './admin.service';
-import { AdminController } from './admin.controller';
-import { BlockchainModule } from '../blockchain/blockchain.module';
-import { DocumentsModule } from '../documents/documents.module';
+import { AdminController, EstateAuditController, HealthController } from './admin.controller';
+import { IdentityModule } from '../identity/identity.module';
 
 @Module({
-  imports: [BlockchainModule, DocumentsModule],
-  controllers: [AdminController],
+  imports: [IdentityModule],
+  controllers: [HealthController, EstateAuditController, AdminController],
   providers: [AdminService],
   exports: [AdminService],
 })

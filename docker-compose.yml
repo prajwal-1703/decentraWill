@@ -1,36 +1,221 @@
+# DecentraWill: complete local / home-server environment.
+#
+#   cp .env.example .env      # then change every secret
+#   docker compose up -d --build
+#
+# App:        http://localhost:8088          (reverse proxy: SPA + /api)
+# API docs:   http://localhost:8088/api/docs
+# Grafana:    http://localhost:3300          Prometheus: http://localhost:9095
+# MinIO:      http://localhost:9003 (console)
+#
+# Infrastructure only (for `npm run start:dev` on the host):
+#   docker compose up -d postgres redis minio
+
+x-app-env: &app-env
+  NODE_ENV: ${NODE_ENV:-production}
+  DATABASE_URL: postgresql://${POSTGRES_USER:-decentrawill}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-decentrawill}?schema=public
+  REDIS_URL: redis://redis:6379
+  APP_URL: ${APP_URL:-http://localhost:8088}
+  WEB_URL: ${WEB_URL:-http://localhost:8088}
+  CORS_ORIGIN: ${WEB_URL:-http://localhost:8088}
+  STORAGE_PROVIDER: s3
+  S3_ENDPOINT: http://minio:9000
+  S3_BUCKET: ${S3_BUCKET:-decentrawill-vault}
+  S3_ACCESS_KEY: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+  S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET in .env}
+  JWT_STEP_UP_SECRET: ${JWT_STEP_UP_SECRET:?set JWT_STEP_UP_SECRET in .env}
+  MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:?set MASTER_ENCRYPTION_KEY in .env}
+  KYC_WEBHOOK_SECRET: ${KYC_WEBHOOK_SECRET:?set KYC_WEBHOOK_SECRET in .env}
+  ESIGN_WEBHOOK_SECRET: ${ESIGN_WEBHOOK_SECRET:?set ESIGN_WEBHOOK_SECRET in .env}
+  KEY_PROVIDER: ${KEY_PROVIDER:-development}
+  KMS_KEY_ID: ${KMS_KEY_ID:-}
+  KMS_REGION: ${KMS_REGION:-us-east-1}
+  KMS_ENDPOINT: ${KMS_ENDPOINT:-}
+  IPFS_PROVIDER: ${IPFS_PROVIDER:-none}
+  IPFS_API_URL: ${IPFS_API_URL:-http://ipfs:5001}
+  WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
+  WEBAUTHN_ORIGINS: ${WEBAUTHN_ORIGINS:-http://localhost:8088}
+  OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-Single sign-on}
+  OIDC_ISSUER: ${OIDC_ISSUER:-}
+  OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+  OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+  BLOCKCHAIN_MODE: ${BLOCKCHAIN_MODE:-simulated}
+  BLOCKCHAIN_RPC_URL: ${BLOCKCHAIN_RPC_URL:-}
+  BLOCKCHAIN_CHAIN_ID: ${BLOCKCHAIN_CHAIN_ID:-11155111}
+  BLOCKCHAIN_SIGNER_KEY: ${BLOCKCHAIN_SIGNER_KEY:-}
+  BLOCKCHAIN_DEPLOY_BLOCK: ${BLOCKCHAIN_DEPLOY_BLOCK:-0}
+  CONTRACT_WILL_REGISTRY: ${CONTRACT_WILL_REGISTRY:-}
+  CONTRACT_INTEGRITY_ANCHOR: ${CONTRACT_INTEGRITY_ANCHOR:-}
+  CONTRACT_ATTESTATION_REGISTRY: ${CONTRACT_ATTESTATION_REGISTRY:-}
+  CONTRACT_ASSET_REGISTRY: ${CONTRACT_ASSET_REGISTRY:-}
+  CONTRACT_GOVERNANCE_REGISTRY: ${CONTRACT_GOVERNANCE_REGISTRY:-}
+  CONTRACT_ASSET_TRANSFER_MANAGER: ${CONTRACT_ASSET_TRANSFER_MANAGER:-}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+
 services:
   postgres:
     image: postgres:15-alpine
     container_name: decentrawill-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: decentrawill
-      POSTGRES_PASSWORD: decentrawill_secure_pass
-      POSTGRES_DB: decentrawill
-    ports:
-      - "5434:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
+      POSTGRES_USER: ${POSTGRES_USER:-decentrawill}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-decentrawill}
+    ports: ['127.0.0.1:5434:5432']
+    volumes: [postgres_data:/var/lib/postgresql/data, ./infra/postgres:/docker-entrypoint-initdb.d:ro]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U decentrawill -d decentrawill"]
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-decentrawill} -d ${POSTGRES_DB:-decentrawill}']
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+    networks: [backend]
 
   redis:
     image: redis:7-alpine
     container_name: decentrawill-redis
     restart: unless-stopped
-    ports:
-      - "6380:6379"
-    volumes:
-      - redis_data:/data
+    # AOF persistence: queued jobs survive a restart (the outbox can replay anyway).
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    ports: ['127.0.0.1:6380:6379']
+    volumes: [redis_data:/data]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+    networks: [backend]
+
+  minio:
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    container_name: decentrawill-minio
+    restart: unless-stopped
+    command: ['server', '/data', '--console-address', ':9001']
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    ports: ['127.0.0.1:9002:9000', '127.0.0.1:9003:9001']
+    volumes: [minio_data:/data]
+    healthcheck:
+      test: ['CMD', 'mc', 'ready', 'local']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  minio-init:
+    # Creates the vault bucket and turns on object versioning (backup / restore).
+    image: minio/mc:RELEASE.2024-11-21T17-21-54Z
+    depends_on: { minio: { condition: service_healthy } }
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
+    entrypoint: ['sh', '-c', 'mc mb --ignore-existing local/${S3_BUCKET:-decentrawill-vault} && mc version enable local/${S3_BUCKET:-decentrawill-vault} && mc anonymous set none local/${S3_BUCKET:-decentrawill-vault}']
+    networks: [backend]
+
+  api:
+    build: { context: ., dockerfile: infra/docker/backend.Dockerfile }
+    image: decentrawill-backend:latest
+    container_name: decentrawill-api
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      WORKERS_IN_API: 'false'
+    # Migrations run on every start; they are idempotent.
+    command: ['sh', '-c', 'npx prisma migrate deploy && node dist/src/main.js']
+    ports: ['127.0.0.1:4000:4000']
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      minio-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://localhost:4000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks: [backend, frontend]
+
+  worker:
+    image: decentrawill-backend:latest
+    container_name: decentrawill-worker
+    restart: unless-stopped
+    environment: *app-env
+    command: ['node', 'dist/src/worker.js']
+    depends_on:
+      api: { condition: service_healthy }
+    networks: [backend]
+
+  web:
+    build: { context: ., dockerfile: infra/docker/frontend.Dockerfile }
+    container_name: decentrawill-web
+    restart: unless-stopped
+    networks: [frontend]
+
+  proxy:
+    image: nginx:1.27-alpine
+    container_name: decentrawill-proxy
+    restart: unless-stopped
+    volumes: ['./infra/nginx/reverse-proxy.conf:/etc/nginx/conf.d/default.conf:ro']
+    ports: ['${PROXY_PORT:-8088}:80']
+    depends_on:
+      api: { condition: service_healthy }
+      web: { condition: service_started }
+    networks: [frontend]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: decentrawill-prometheus
+    restart: unless-stopped
+    volumes: ['./infra/prometheus:/etc/prometheus:ro', 'prometheus_data:/prometheus']
+    ports: ['127.0.0.1:9095:9090']
+    networks: [backend]
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: decentrawill-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports: ['127.0.0.1:3300:3000']
+    depends_on: [prometheus]
+    networks: [backend]
+
+  # ── Optional, opt-in with --profile ──────────────────────────────────────
+
+  # Local EVM for BLOCKCHAIN_MODE=live (docs/blockchain.md). Chain id 31337.
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:stable
+    container_name: decentrawill-anvil
+    profiles: [chain]
+    entrypoint: ['anvil', '--host', '0.0.0.0', '--chain-id', '31337', '--block-time', '1']
+    ports: ['127.0.0.1:8545:8545']
+    networks: [backend]
+
+  # Optional IPFS mirror of encrypted documents (IPFS_PROVIDER=kubo, IPFS_API_URL=http://ipfs:5001).
+  ipfs:
+    image: ipfs/kubo:v0.32.1
+    container_name: decentrawill-ipfs
+    profiles: [ipfs]
+    restart: unless-stopped
+    volumes: ['ipfs_data:/data/ipfs']
+    ports: ['127.0.0.1:5011:5001']
+    networks: [backend]
+
+networks:
+  backend:
+  frontend:
 
 volumes:
   postgres_data:
   redis_data:
+  minio_data:
+  prometheus_data:
+  grafana_data:
+  ipfs_data:

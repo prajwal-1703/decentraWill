@@ -35,6 +35,17 @@
   background: #323A4C;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
+
+:focus-visible { outline: 2px solid #34D399; outline-offset: 2px; }
+
+@media print {
+  aside, header, footer, nav, button { display: none !important; }
+  body { background: #fff; color: #000; }
+}
+
 @layer utilities {
   .text-glow-emerald {
     text-shadow: 0 0 16px rgba(16, 185, 129, 0.4);

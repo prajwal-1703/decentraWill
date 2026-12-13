@@ -1,53 +1,46 @@
-import { Controller, Post, Get, Body, Param, Headers, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { Body, Controller, Get, Headers, HttpCode, Param, Post } from '@nestjs/common';
+import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { GovernanceService } from './governance.service';
-import { CreateProposalDto, CastVoteDto } from './governance.dto';
-import { JwtAuthGuard } from '../../common/guards';
-import { CurrentUser } from '../../common/decorators';
+import { CastVoteDto, CreateProposalDto } from './governance.dto';
+import { AuthUser, CurrentUser } from '../../common/decorators';
 
 @ApiTags('Governance & Voting')
-@Controller('api/v1')
-@UseGuards(JwtAuthGuard)
 @ApiBearerAuth()
+@Controller('api/v1')
 export class GovernanceController {
-  constructor(private readonly governanceService: GovernanceService) {}
+  constructor(private readonly governance: GovernanceService) {}
 
   @Post('estates/:estateId/proposals')
-  @ApiOperation({ summary: 'Create a new estate governance proposal' })
-  async createProposal(
-    @CurrentUser('id') userId: string,
-    @Param('estateId') estateId: string,
-    @Body() dto: CreateProposalDto
-  ) {
-    return this.governanceService.createProposal(userId, estateId, dto);
-  }
-
-  @Post('proposals/:proposalId/vote')
-  @ApiOperation({ summary: 'Cast an auditable vote on a proposal' })
-  async castVote(
-    @CurrentUser('id') userId: string,
-    @Param('proposalId') proposalId: string,
-    @Body() dto: CastVoteDto,
-    @Headers('x-step-up-token') stepUpToken?: string
-  ) {
-    return this.governanceService.castVote(userId, proposalId, dto, stepUpToken);
-  }
-
-  @Get('proposals/:proposalId')
-  @ApiOperation({ summary: 'Get details, vote tally, and outcome of a proposal' })
-  async getProposal(
-    @CurrentUser('id') userId: string,
-    @Param('proposalId') proposalId: string
-  ) {
-    return this.governanceService.getProposal(userId, proposalId);
+  @ApiOperation({ summary: 'Open a general proposal. Activation and transfer proposals are opened by their workflows.' })
+  create(@CurrentUser('id') userId: string, @Param('estateId') estateId: string, @Body() dto: CreateProposalDto) {
+    return this.governance.create(userId, estateId, dto);
   }
 
   @Get('estates/:estateId/proposals')
-  @ApiOperation({ summary: 'List all proposals for an estate' })
-  async listEstateProposals(
-    @CurrentUser('id') userId: string,
-    @Param('estateId') estateId: string
-  ) {
-    return this.governanceService.listEstateProposals(userId, estateId);
+  @ApiOperation({ summary: 'Proposals of an estate the caller may see, with tally, quorum, threshold and the caller\'s vote state' })
+  list(@CurrentUser('id') userId: string, @Param('estateId') estateId: string) {
+    return this.governance.list(userId, estateId);
+  }
+
+  @Get('proposals/:proposalId')
+  @ApiOperation({ summary: 'One proposal' })
+  get(@CurrentUser('id') userId: string, @Param('proposalId') proposalId: string) {
+    return this.governance.get(userId, proposalId);
+  }
+
+  @Post('proposals/:proposalId/vote')
+  @HttpCode(200)
+  @ApiHeader({ name: 'idempotency-key', required: true })
+  @ApiHeader({ name: 'x-step-up-token', required: false, description: 'Required for high-impact proposals' })
+  @ApiOperation({ summary: 'Cast a vote. One vote per participant; high-impact proposals require step-up.' })
+  vote(@CurrentUser() user: AuthUser, @Param('proposalId') proposalId: string, @Body() dto: CastVoteDto, @Headers('idempotency-key') key?: string) {
+    return this.governance.castVote(user, proposalId, dto.choice, key);
+  }
+
+  @Post('proposals/:proposalId/cancel')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Cancel an open general proposal (author or testator)' })
+  cancel(@CurrentUser('id') userId: string, @Param('proposalId') proposalId: string) {
+    return this.governance.cancel(userId, proposalId);
   }
 }

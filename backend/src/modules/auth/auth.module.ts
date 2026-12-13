@@ -1,12 +1,12 @@
 import { Module } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
-import { CryptoService } from '../../common/crypto.service';
-import { JwtAuthGuard } from '../../common/guards';
+import { MfaService, TokenService } from './mfa.service';
+import { OAuthController, OAuthService } from './oauth.service';
 
 @Module({
-  controllers: [AuthController],
-  providers: [AuthService, CryptoService, JwtAuthGuard],
-  exports: [AuthService, JwtAuthGuard],
+  controllers: [AuthController, OAuthController],
+  providers: [AuthService, TokenService, MfaService, OAuthService],
+  exports: [AuthService],
 })
 export class AuthModule {}

@@ -184,6 +184,11 @@ Once all estate conditions are satisfied (testator decease verified, grace perio
 #### Key Functions
 - `executeNativeTransfer(bytes32 transferCaseHash, address payable to, uint256 amount)`: Executes an ETH payout to the beneficiary, recording the case to prevent replay.
 - `recordTransferExecution(bytes32 transferCaseHash, address token, address from, address to, uint256 amount)`: Records on-chain execution proof for tokens transferred via authorized external token handlers.
+- `executeTokenTransfer(bytes32 transferCaseHash, address token, address to, uint256 amount)`: Transfers ERC-20 tokens held in escrow by the contract to the beneficiary. Tolerates tokens that return no boolean. Used by the backend for `ERC20` assets.
+- `transferOwnership(address newOwner)`: Hands the contract to a new platform signer (key rotation).
+- `isExecuted(bytes32 transferCaseHash)`: Whether a transfer case has already executed.
+
+All three execution functions are `onlyOwner`, execute a case at most once (`executedCases`), write state before any external call (checks-effects-interactions) and the two value-moving functions carry a reentrancy guard. NFT (`ERC721`/`ERC1155`) transfers are made by the holder wallet; `recordTransferExecution` records the authorised execution.
 
 ---
 

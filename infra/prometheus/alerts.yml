@@ -1,0 +1,23 @@
+groups:
+  - name: decentrawill
+    rules:
+      - alert: ApiHighErrorRate
+        expr: sum(rate(dw_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(dw_http_requests_total[5m])), 1) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: 'More than 5% of API requests are failing' }
+      - alert: DeadLetteredJobs
+        expr: sum(dw_queue_failed_jobs) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations: { summary: 'Background jobs exhausted their retries; see /api/v1/admin/queues' }
+      - alert: BlockchainReconciliationBacklog
+        expr: dw_blockchain_reconciliation_backlog > 0
+        for: 30m
+        labels: { severity: critical }
+        annotations: { summary: 'Anchors are FAILED or need reconciliation' }
+      - alert: OutboxStuck
+        expr: dw_outbox_backlog > 100
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: 'Outbox events are not being dispatched' }

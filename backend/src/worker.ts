@@ -1,37 +1,21 @@
+import './tracing';
+import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
-import { Logger } from '@nestjs/common';
-import { OutboxService } from './jobs/outbox.service';
-import { BlockchainService } from './modules/blockchain/blockchain.service';
+import { JsonLogger } from './common/observability';
+import { WorkerService } from './jobs/worker.service';
 
-async function bootstrapWorker() {
-  const logger = new Logger('DecentraWillWorker');
-  logger.log('Starting DecentraWill background worker daemon...');
-
-  const app = await NestFactory.createApplicationContext(AppModule);
-  const outboxService = app.get(OutboxService);
-  const blockchainService = app.get(BlockchainService);
-
-  // Background polling loop for Outbox events & Reconciliation
-  const interval = setInterval(async () => {
-    try {
-      await outboxService.processPendingEvents();
-      await blockchainService.reconcile();
-    } catch (err: any) {
-      logger.error(`Worker error: ${err.message}`);
-    }
-  }, 5000);
-
-  const shutdown = async () => {
-    clearInterval(interval);
-    await app.close();
-    process.exit(0);
-  };
-
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-
-  logger.log('DecentraWill worker daemon is active.');
+/** Standalone worker process: no HTTP server, horizontally scalable. */
+async function main() {
+  const logger = new JsonLogger();
+  const app = await NestFactory.createApplicationContext(AppModule, { logger });
+  app.enableShutdownHooks();
+  await app.get(WorkerService).start();
+  new Logger('Worker').log('DecentraWill worker is running');
 }
 
-bootstrapWorker();
+main().catch((err) => {
+  // eslint-disable-next-line no-console
+  console.error('Fatal worker startup error:', err.message);
+  process.exit(1);
+});

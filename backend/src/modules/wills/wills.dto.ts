@@ -1,61 +1,94 @@
-import { IsNotEmpty, IsOptional, IsString, IsArray, ValidateNested, IsInt } from 'class-validator';
+import { ArrayMaxSize, Equals, IsArray, IsIn, IsInt, IsNotEmpty, IsObject, IsOptional, IsString, IsUUID, MaxLength, Min, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+export const WILL_MODES = ['TESTATOR_LED', 'ADVOCATE_LED', 'COLLABORATIVE'];
 
 export class CreateWillDto {
-  @ApiProperty({ example: 'estate-uuid-here' })
-  @IsString()
-  @IsNotEmpty()
+  @ApiProperty()
+  @IsUUID()
   estateId!: string;
 
-  @ApiProperty({ example: 'Last Will and Testament of John Doe' })
+  @ApiProperty({ example: 'Last Will and Testament of Rajesh Sharma' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(200)
   title!: string;
 
-  @ApiProperty({ example: 'TESTATOR_LED', enum: ['TESTATOR_LED', 'ADVOCATE_LED', 'COLLABORATIVE'], required: false })
+  @ApiPropertyOptional({ enum: WILL_MODES, default: 'TESTATOR_LED' })
   @IsOptional()
-  @IsString()
+  @IsIn(WILL_MODES)
   mode?: string;
 }
 
-export class CreateClauseDto {
+export class ClauseDto {
   @ApiProperty({ example: 1 })
   @IsInt()
+  @Min(1)
   clauseNo!: number;
 
   @ApiProperty({ example: 'Appointment of Executor' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(200)
   title!: string;
 
-  @ApiProperty({ example: 'I appoint Jane Doe as the primary executor of this estate.' })
+  @ApiProperty({ example: 'I appoint Suresh Menon as the executor of this will.' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(20000)
   content!: string;
 
-  @ApiProperty({ required: false })
+  @ApiPropertyOptional({ description: 'Free-form structured data, e.g. { category: "EXECUTOR" }' })
   @IsOptional()
-  metadata?: any;
+  @IsObject()
+  metadata?: Record<string, unknown>;
 }
 
 export class CreateWillVersionDto {
-  @ApiProperty({ type: [CreateClauseDto], required: false })
+  @ApiPropertyOptional({ description: 'Structured builder data: testator details, family, beneficiaries, executors, distribution, special instructions' })
+  @IsOptional()
+  @IsObject()
+  content?: Record<string, unknown>;
+
+  @ApiPropertyOptional({ type: [ClauseDto] })
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(200)
   @ValidateNested({ each: true })
-  @Type(() => CreateClauseDto)
-  clauses?: CreateClauseDto[];
+  @Type(() => ClauseDto)
+  clauses?: ClauseDto[];
 
-  @ApiProperty({ required: false })
+  @ApiPropertyOptional({ example: 'Added the Bengaluru residence to the distribution' })
   @IsOptional()
   @IsString()
-  documentId?: string;
+  @MaxLength(500)
+  changeSummary?: string;
+}
+
+export class UpdateWillVersionDto extends CreateWillVersionDto {
+  @ApiPropertyOptional({ description: 'Revision the client last read. A mismatch returns 409 STALE_VERSION instead of overwriting newer work.' })
+  @IsOptional()
+  @IsInt()
+  expectedRevision?: number;
+}
+
+export class RequestChangesDto {
+  @ApiProperty({ example: 'Clause 4 should name an alternate executor.' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(2000)
+  comment!: string;
 }
 
 export class FinalizeVersionDto {
-  @ApiProperty({ example: 'I confirm and finalize this will under oath and policy guidelines.' })
+  @ApiProperty({ example: 'I confirm this is my will and I finalize this version.' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(500)
   confirmationStatement!: string;
+
+  @ApiProperty({ description: 'Must be true: the testator acknowledges the estate policy and that the finalized version is immutable.' })
+  @Equals(true, { message: 'policyAcknowledged must be true' })
+  policyAcknowledged!: boolean;
 }

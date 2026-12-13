@@ -1,3 +1,9 @@
+// DecentraWill data model.
+// PostgreSQL is the authoritative source for application state, permissions,
+// workflow state, participants, policies, approvals and votes.
+// Constraints that Prisma cannot express (partial unique indexes, CHECKs) live
+// in prisma/migrations/*/migration.sql and are documented in docs/database.md.
+
 generator client {
   provider = "prisma-client-js"
 }
@@ -6,6 +12,8 @@ datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
+
+// ───────────────────────────── Enums ─────────────────────────────
 
 enum UserStatus {
   PENDING
@@ -21,6 +29,18 @@ enum RoleType {
   EXECUTOR
   BENEFICIARY
   ADMIN
+}
+
+enum MembershipStatus {
+  ACTIVE
+  REVOKED
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
 }
 
 enum WillStatus {
@@ -147,115 +167,220 @@ enum OutboxStatus {
   FAILED
 }
 
-model User {
-  id             String       @id @default(uuid())
-  email          String       @unique
-  passwordHash   String
-  status         UserStatus   @default(ACTIVE)
-  failedLogins   Int          @default(0)
-  lockedUntil    DateTime?
-  emailVerified  Boolean      @default(false)
-  createdAt      DateTime     @default(now())
-  updatedAt      DateTime     @updatedAt
+// ─────────────────────── Identity & access ───────────────────────
 
-  profile        UserProfile?
-  identities     AuthIdentity[]
-  sessions       Session[]
-  memberships    EstateMembership[]
-  ownedEstates   Estate[]     @relation("EstateOwner")
-  attestations   Attestation[]
-  votes          Vote[]
-  accessGrants   AccessGrant[]
-  notifications  Notification[]
-  auditEvents    AuditEvent[] @relation("UserAuditEvents")
+model User {
+  id              String     @id @default(uuid())
+  email           String     @unique
+  passwordHash    String
+  status          UserStatus @default(PENDING)
+  // Platform operator flag. Estate roles never grant platform-admin powers.
+  isPlatformAdmin Boolean    @default(false)
+  failedLogins    Int        @default(0)
+  lockedUntil     DateTime?
+  emailVerified   Boolean    @default(false)
+  // Authenticator-app MFA: the RFC 6238 secret, wrapped by the key provider
+  // (JSON WrappedKey). Login needs a code only once totpEnabledAt is set.
+  totpSecret      Json?
+  totpEnabledAt   DateTime?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  profile       UserProfile?
+  identities    AuthIdentity[]
+  sessions      Session[]
+  oneTimeTokens OneTimeToken[]
+  kycChecks     KycVerification[]
+  memberships   EstateMembership[]
+  ownedEstates  Estate[]             @relation("EstateOwner")
+  attestations  Attestation[]
+  votes         Vote[]
+  accessGrants  AccessGrant[]
+  notifications Notification[]
+  auditEvents   AuditEvent[]         @relation("UserAuditEvents")
+  passkeys      WebAuthnCredential[]
+  signingKeys   SigningKey[]
 }
 
 model UserProfile {
-  id              String     @id @default(uuid())
-  userId          String     @unique
-  user            User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id              String    @id @default(uuid())
+  userId          String    @unique
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   fullName        String?
   phone           String?
+  // Set only after an SMS code sent to `phone` was confirmed; cleared when the number changes.
+  phoneVerifiedAt DateTime?
   address         String?
-  kycStatus       KycStatus  @default(NOT_STARTED)
+  // Denormalised from the latest KycVerification row for cheap reads.
+  kycStatus       KycStatus @default(NOT_STARTED)
   kycReference    String?
   kycVerifiedAt   DateTime?
-  stepUpToken     String?
-  stepUpExpiresAt DateTime?
-  createdAt       DateTime   @default(now())
-  updatedAt       DateTime   @updatedAt
+  intendedRole    RoleType?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 }
 
+/// Linked external identities. provider = "wallet" rows hold a verified wallet;
+/// the unique index guarantees one wallet belongs to exactly one account.
 model AuthIdentity {
-  id             String    @id @default(uuid())
-  userId         String
-  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  provider       String    // "local", "wallet", "oauth"
-  providerId     String?
-  walletAddress  String?
-  walletNonce    String?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  id            String    @id @default(uuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider      String
+  providerId    String
+  walletAddress String?
+  verifiedAt    DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
 
   @@unique([provider, providerId])
-  @@index([walletAddress])
+  @@index([userId])
 }
 
+/// One row per login. Access tokens are JWTs carrying the session id;
+/// refresh tokens are opaque and stored only as SHA-256 hashes.
 model Session {
-  id           String    @id @default(uuid())
-  userId       String
-  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  token        String    @unique
-  refreshToken String    @unique
-  userAgent    String?
-  ipAddress    String?
-  isRevoked    Boolean   @default(false)
-  expiresAt    DateTime
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  id                  String   @id @default(uuid())
+  userId              String
+  user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokenHash    String   @unique
+  // Hash of the token replaced by the last rotation; presenting it again is
+  // treated as token theft and revokes the session.
+  previousRefreshHash String?  @unique
+  userAgent           String?
+  ipAddress           String?
+  isRevoked           Boolean  @default(false)
+  revokedReason       String?
+  expiresAt           DateTime
+  lastUsedAt          DateTime @default(now())
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
   @@index([userId])
 }
 
-model Estate {
-  id                 String              @id @default(uuid())
-  name               String
-  description        String?
-  ownerId            String
-  owner              User                @relation("EstateOwner", fields: [ownerId], references: [id])
-  status             String              @default("ACTIVE")
-  createdAt          DateTime            @default(now())
-  updatedAt          DateTime            @updatedAt
+/// Single-use secrets (hashed at rest): email verification, password reset,
+/// step-up OTP codes and wallet-link nonces.
+/// A passkey (WebAuthn credential). Only the public key is stored.
+model WebAuthnCredential {
+  id           String    @id @default(uuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  credentialId String    @unique // base64url
+  publicKey    Bytes // COSE public key
+  counter      BigInt    @default(0)
+  transports   String[]
+  name         String
+  createdAt    DateTime  @default(now())
+  lastUsedAt   DateTime?
 
-  memberships        EstateMembership[]
-  wills              Will[]
-  willVersions       WillVersion[]
-  documents          Document[]
-  assets             Asset[]
-  policies           WorkflowPolicy[]
-  workflowInstances  WorkflowInstance[]
-  proposals          Proposal[]
-  accessGrants       AccessGrant[]
-  proofOfLifeCycles  ProofOfLifeCycle[]
-  activationCases    ActivationCase[]
-  auditEvents        AuditEvent[]
-  notifications      Notification[]
-  blockchainAnchors  BlockchainAnchor[]
-  invitations        ParticipantInvitation[]
+  @@index([userId])
+}
+
+/// Cryptographic digital signing key (ECDSA P-256 public key in SPKI PEM/base64; private key stays in user's browser/device).
+model SigningKey {
+  id            String    @id @default(uuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label         String
+  algorithm     String    @default("ECDSA-P256-SHA256")
+  publicKeySpki String // base64 DER SPKI
+  fingerprint   String    @unique // SHA-256 hex of SPKI bytes
+  revokedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  lastUsedAt    DateTime?
+
+  @@index([userId])
+}
+
+model OneTimeToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   String // EMAIL_VERIFY | PASSWORD_RESET | STEP_UP_OTP | WALLET_NONCE | MFA_LOGIN | MFA_RECOVERY | PHONE_VERIFY | OAUTH_STATE | WEBAUTHN_CHALLENGE
+  tokenHash String    @unique
+  context   String? // e.g. the wallet address a nonce was issued for
+  attempts  Int       @default(0)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, purpose])
+}
+
+model KycVerification {
+  id                String    @id @default(uuid())
+  userId            String
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider          String
+  providerReference String    @unique
+  status            KycStatus @default(PENDING)
+  evidenceReference String?
+  metadata          Json?
+  startedAt         DateTime  @default(now())
+  verifiedAt        DateTime?
+  expiresAt         DateTime?
+  revokedAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([userId])
+}
+
+/// Webhook de-duplication: UNIQUE(provider_event_id).
+model ProviderEvent {
+  id              String   @id @default(uuid())
+  provider        String
+  providerEventId String   @unique
+  eventType       String
+  payload         Json
+  processedAt     DateTime @default(now())
+}
+
+// ─────────────────────── Estate & participants ───────────────────────
+
+model Estate {
+  id          String   @id @default(uuid())
+  name        String
+  description String?
+  ownerId     String
+  owner       User     @relation("EstateOwner", fields: [ownerId], references: [id])
+  status      String   @default("ACTIVE") // ACTIVE | IN_SETTLEMENT | ARCHIVED
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  memberships       EstateMembership[]
+  invitations       ParticipantInvitation[]
+  wills             Will[]
+  willVersions      WillVersion[]
+  documents         Document[]
+  assets            Asset[]
+  transferCases     TransferCase[]
+  policies          WorkflowPolicy[]
+  workflowInstances WorkflowInstance[]
+  proposals         Proposal[]
+  accessGrants      AccessGrant[]
+  proofOfLifeCycles ProofOfLifeCycle[]
+  activationCases   ActivationCase[]
+  verificationCases VerificationCase[]
+  auditEvents       AuditEvent[]
+  notifications     Notification[]
+  blockchainAnchors BlockchainAnchor[]
 
   @@index([ownerId])
 }
 
 model EstateMembership {
-  id        String     @id @default(uuid())
+  id        String           @id @default(uuid())
   estateId  String
-  estate    Estate     @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  estate    Estate           @relation(fields: [estateId], references: [id], onDelete: Cascade)
   userId    String
-  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   role      RoleType
-  status    String     @default("ACTIVE") // ACTIVE, REVOKED
-  joinedAt  DateTime   @default(now())
-  updatedAt DateTime   @updatedAt
+  status    MembershipStatus @default(ACTIVE)
+  joinedAt  DateTime         @default(now())
+  revokedAt DateTime?
+  updatedAt DateTime         @updatedAt
 
   @@unique([estateId, userId, role])
   @@index([userId])
@@ -263,52 +388,67 @@ model EstateMembership {
 }
 
 model ParticipantInvitation {
-  id           String     @id @default(uuid())
-  estateId     String
-  estate       Estate     @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  email        String
-  role         RoleType
-  tokenHash    String     @unique
-  expiresAt    DateTime
-  isAccepted   Boolean    @default(false)
-  acceptedAt   DateTime?
-  acceptedBy   String?
-  invitedBy    String
-  createdAt    DateTime   @default(now())
+  id         String           @id @default(uuid())
+  estateId   String
+  estate     Estate           @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  email      String
+  role       RoleType
+  tokenHash  String           @unique
+  status     InvitationStatus @default(PENDING)
+  expiresAt  DateTime
+  acceptedAt DateTime?
+  acceptedBy String?
+  revokedAt  DateTime?
+  invitedBy  String
+  createdAt  DateTime         @default(now())
 
   @@index([estateId])
   @@index([email])
 }
 
+// ─────────────────────── Wills & versions ───────────────────────
+
 model Will {
-  id          String        @id @default(uuid())
-  estateId    String
-  estate      Estate        @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  title       String
-  mode        String        @default("TESTATOR_LED") // TESTATOR_LED, ADVOCATE_LED, COLLABORATIVE
-  status      WillStatus    @default(DRAFT)
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
+  id        String     @id @default(uuid())
+  estateId  String
+  estate    Estate     @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  title     String
+  mode      String     @default("TESTATOR_LED") // TESTATOR_LED | ADVOCATE_LED | COLLABORATIVE
+  status    WillStatus @default(DRAFT)
+  createdBy String
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
 
-  versions    WillVersion[]
+  versions WillVersion[]
 
-  @@index([estateId])
+  // One will per estate; its history lives in WillVersion.
+  @@unique([estateId])
 }
 
 model WillVersion {
-  id                String             @id @default(uuid())
-  willId            String
-  will              Will               @relation(fields: [willId], references: [id], onDelete: Cascade)
-  estateId          String
-  estate            Estate             @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  versionNo         Int
-  status            WillStatus         @default(DRAFT)
-  clausesJson       Json?
-  sha256            String?
-  documentId        String?
-  finalizedAt       DateTime?
-  createdAt         DateTime           @default(now())
-  updatedAt         DateTime           @updatedAt
+  id            String     @id @default(uuid())
+  willId        String
+  will          Will       @relation(fields: [willId], references: [id], onDelete: Cascade)
+  estateId      String
+  estate        Estate     @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  versionNo     Int
+  status        WillStatus @default(DRAFT)
+  // Structured builder data (testator details, family, beneficiaries,
+  // executors, distribution, special instructions).
+  content       Json?
+  // SHA-256 over the canonical structured content + clauses. Attestations
+  // bind to this value, so any edit invalidates earlier attestations.
+  contentHash   String?
+  // SHA-256 assigned at finalization (content + documents + attestations).
+  sha256        String?
+  changeSummary String?
+  createdBy     String
+  finalizedBy   String?
+  finalizedAt   DateTime?
+  // Optimistic-lock counter bumped on every draft mutation.
+  revision      Int        @default(0)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
 
   clauses           WillClause[]
   documents         Document[]
@@ -316,72 +456,90 @@ model WillVersion {
   blockchainAnchors BlockchainAnchor[]
 
   @@unique([estateId, versionNo])
+  // + partial unique index: one ACTIVE version per estate (see migration).
   @@index([willId])
   @@index([estateId])
 }
 
 model WillClause {
-  id         String      @id @default(uuid())
-  versionId  String
-  version    WillVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
-  clauseNo   Int
-  title      String
-  content    String
-  metadata   Json?
-  createdAt  DateTime    @default(now())
+  id        String      @id @default(uuid())
+  versionId String
+  version   WillVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  clauseNo  Int
+  title     String
+  content   String
+  metadata  Json?
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
 
+  @@unique([versionId, clauseNo])
   @@index([versionId])
 }
 
+// ─────────────────────── Document vault ───────────────────────
+
 model Document {
-  id             String         @id @default(uuid())
-  estateId       String
-  estate         Estate         @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  versionId      String?
-  version        WillVersion?   @relation(fields: [versionId], references: [id])
-  objectKey      String         @unique
-  originalName   String
-  mimeType       String
-  sizeBytes      Int
-  status         DocumentStatus @default(UPLOADING)
-  sha256         String
-  encryptedDek   String         // base64 encrypted data encryption key
-  dekIv          String         // initialization vector
-  authTag        String?        // AES-GCM auth tag
-  isQuarantined  Boolean        @default(true)
-  scanResult     String?
-  metadata       Json?
-  uploadedBy     String
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @updatedAt
+  id               String          @id @default(uuid())
+  estateId         String
+  estate           Estate          @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  versionId        String?
+  version          WillVersion?    @relation(fields: [versionId], references: [id])
+  activationCaseId String?
+  activationCase   ActivationCase? @relation(fields: [activationCaseId], references: [id])
+  category         String          @default("OTHER") // WILL_PACKAGE | IDENTITY | ASSET_EVIDENCE | ACTIVATION_EVIDENCE | TRANSFER_EVIDENCE | OTHER
+  sensitive        Boolean         @default(true)
+  objectKey        String          @unique
+  originalName     String
+  mimeType         String
+  sizeBytes        Int
+  status           DocumentStatus  @default(UPLOADING)
+  sha256           String // SHA-256 of the plaintext bytes, computed server-side
+  encryptedDek     String // base64, DEK wrapped by the master/KMS key
+  dekIv            String // base64
+  authTag          String // base64, GCM tag of the wrapped DEK
+  keyId            String // identifier of the wrapping key (KMS key id / "dev-master-v1")
+  scanResult       String?
+  scannedAt        DateTime?
+  ipfsCid          String? // optional IPFS mirror of the encrypted bytes
+  uploadedBy       String
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
 
   assetDocuments AssetDocument[]
 
-  @@index([estateId])
+  @@index([estateId, createdAt])
   @@index([versionId])
+  @@index([activationCaseId])
 }
 
+// ─────────────────────── Assets ───────────────────────
+
 model Asset {
-  id             String            @id @default(uuid())
-  estateId       String
-  estate         Estate            @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  label          String
-  category       String            // REAL_ESTATE, BANK_ACCOUNT, CRYPTO, STOCKS, VEHICLE, IP, etc.
-  valuation      Decimal?          @db.Decimal(18, 2)
-  currency       String            @default("USD")
-  tokenAddress   String?
-  tokenId        String?
-  chainId        Int?
-  isDigital      Boolean           @default(false)
-  details        Json?
-  createdAt      DateTime          @default(now())
-  updatedAt      DateTime          @updatedAt
+  id            String   @id @default(uuid())
+  estateId      String
+  estate        Estate   @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  label         String
+  category      String
+  valuation     Decimal? @db.Decimal(18, 2)
+  currency      String   @default("USD")
+  // Blockchain-native representation (only when isDigital = true).
+  isDigital     Boolean  @default(false)
+  tokenStandard String? // NATIVE_ETH | ERC20 | ERC721 | ERC1155
+  tokenAddress  String?
+  tokenId       String?
+  chainId       Int?
+  holderWallet  String?
+  details       Json? // ownership notes, legal constraints, transfer instructions
+  status        String   @default("REGISTERED") // REGISTERED | IN_TRANSFER | TRANSFERRED
+  createdBy     String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 
-  documents      AssetDocument[]
-  allocations    AssetAllocation[]
-  transferCases  TransferCase[]
+  documents     AssetDocument[]
+  allocations   AssetAllocation[]
+  transferCases TransferCase[]
 
-  @@index([estateId])
+  @@index([estateId, createdAt])
 }
 
 model AssetDocument {
@@ -398,7 +556,7 @@ model AssetAllocation {
   id            String   @id @default(uuid())
   assetId       String
   asset         Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
-  beneficiaryId String   // User ID of beneficiary
+  beneficiaryId String
   percentage    Decimal? @db.Decimal(5, 2)
   fixedAmount   Decimal? @db.Decimal(18, 2)
   instructions  String?
@@ -406,42 +564,62 @@ model AssetAllocation {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  @@index([assetId])
+  @@unique([assetId, beneficiaryId])
   @@index([beneficiaryId])
 }
 
 model TransferCase {
-  id            String         @id @default(uuid())
-  assetId       String
-  asset         Asset          @relation(fields: [assetId], references: [id], onDelete: Cascade)
-  estateId      String
-  type          String         // PHYSICAL_LEGAL, BLOCKCHAIN_NATIVE
-  status        TransferStatus @default(DRAFT)
-  executorId    String?
-  beneficiaryId String
-  externalRef   String?
-  evidence      Json?
-  txHash        String?
-  createdAt     DateTime       @default(now())
-  updatedAt     DateTime       @updatedAt
+  id               String           @id @default(uuid())
+  assetId          String
+  asset            Asset            @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  estateId         String
+  estate           Estate           @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  type             String // PHYSICAL_LEGAL | BLOCKCHAIN_NATIVE
+  status           TransferStatus   @default(DRAFT)
+  executorId       String?
+  beneficiaryId    String
+  recipientWallet  String?
+  amount           String? // token units as a decimal string (BLOCKCHAIN_NATIVE)
+  externalRef      String?
+  requiredEvidence Json?
+  evidence         Json?
+  approvedBy       String?
+  approvedAt       DateTime?
+  proposalId       String?
+  txHash           String?
+  chainStatus      BlockchainStatus @default(NOT_REQUESTED)
+  failureReason    String?
+  completedAt      DateTime?
+  acknowledgedAt   DateTime? // beneficiary acknowledgement of receipt
+  createdBy        String
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
 
+  // + partial unique index: one open transfer case per (asset, beneficiary).
   @@index([assetId])
-  @@index([estateId])
+  @@index([estateId, createdAt])
 }
 
+// ─────────────────────── Verification & attestation ───────────────────────
+
 model Attestation {
-  id             String            @id @default(uuid())
-  versionId      String
-  version        WillVersion       @relation(fields: [versionId], references: [id], onDelete: Cascade)
-  userId         String
-  user           User              @relation(fields: [userId], references: [id])
-  role           RoleType
-  type           String            // OTP, WALLET_SIGNATURE, STEP_UP, E_SIGN
-  signature      String?
-  status         AttestationStatus @default(PENDING)
-  attestedAt     DateTime?
+  id              String            @id @default(uuid())
+  versionId       String
+  version         WillVersion       @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User              @relation(fields: [userId], references: [id])
+  role            RoleType
+  method          String // ACKNOWLEDGEMENT | OTP | STEP_UP | E_SIGN | WALLET_SIGNATURE | DIGITAL_SIGNATURE
+  // The exact draft content this attestation covers.
+  contentHash     String
+  signature       String?
+  provider        String?
+  evidence        Json?
+  status          AttestationStatus @default(PENDING)
+  attestedAt      DateTime?
   rejectionReason String?
-  createdAt      DateTime          @default(now())
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
 
   @@unique([versionId, userId, role])
   @@index([versionId])
@@ -449,57 +627,61 @@ model Attestation {
 }
 
 model VerificationCase {
-  id            String    @id @default(uuid())
-  estateId      String
-  userId        String
-  type          String    // IDENTITY, LEGAL, DOCUMENT, DEATH_EVIDENCE
-  status        String    // PENDING, VERIFIED, REJECTED
-  evidenceRef   String?
-  providerRef   String?
-  notes         String?
-  verifiedAt    DateTime?
-  expiresAt     DateTime?
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  id               String    @id @default(uuid())
+  estateId         String
+  estate           Estate    @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  type             String // PROOF_OF_LIFE_INQUIRY | ACTIVATION_EVIDENCE | DOCUMENT | PROFESSIONAL
+  status           String    @default("OPEN") // OPEN | VERIFIED | REJECTED | CLOSED
+  subjectUserId    String?
+  openedBy         String?
+  resolvedBy       String?
+  activationCaseId String?
+  evidenceRef      String?
+  providerRef      String?
+  notes            String?
+  resolvedAt       DateTime?
+  expiresAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
-  @@index([estateId])
-  @@index([userId])
+  @@index([estateId, createdAt])
 }
 
-model WorkflowPolicy {
-  id                String   @id @default(uuid())
-  estateId          String
-  estate            Estate   @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  version           Int      @default(1)
-  requiredAdvocate  Boolean  @default(true)
-  requiredWitnesses Int      @default(2)
-  quorum            Int      @default(2)
-  threshold         Int      @default(2)
-  gracePeriodDays   Int      @default(30)
-  proofOfLifeDays   Int      @default(90)
-  reminderEveryDays Int      @default(7)
-  eligibleRoles     Json     @default("[\"ADVOCATE\", \"EXECUTOR\", \"BENEFICIARY\"]")
-  rawJson           Json?
-  isActive          Boolean  @default(true)
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+// ─────────────────────── Policy & workflow ───────────────────────
 
+/// Versioned, data-driven estate policy. `rules` holds the typed EstatePolicy
+/// document (see src/modules/workflows/policy.ts). Exactly one row per estate
+/// is active (partial unique index in the migration).
+model WorkflowPolicy {
+  id        String   @id @default(uuid())
+  estateId  String
+  estate    Estate   @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  version   Int      @default(1)
+  rules     Json
+  isActive  Boolean  @default(true)
+  createdBy String?
+  createdAt DateTime @default(now())
+
+  @@unique([estateId, version])
   @@index([estateId])
 }
 
 model WorkflowInstance {
-  id         String         @id @default(uuid())
-  estateId   String
-  estate     Estate         @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  type       String         // WILL_FINALIZATION, ACTIVATION, ASSET_TRANSFER
-  state      String         // ACTIVE, COMPLETED, CANCELLED
-  metadata   Json?
-  startedAt  DateTime       @default(now())
-  endedAt    DateTime?
+  id        String    @id @default(uuid())
+  estateId  String
+  estate    Estate    @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  type      String // key of a workflow definition
+  state     String    @default("ACTIVE") // ACTIVE | COMPLETED | REJECTED | CANCELLED
+  refType   String?
+  refId     String?
+  metadata  Json?
+  startedBy String?
+  startedAt DateTime  @default(now())
+  endedAt   DateTime?
 
-  tasks      WorkflowTask[]
+  tasks WorkflowTask[]
 
-  @@index([estateId])
+  @@index([estateId, startedAt])
 }
 
 model WorkflowTask {
@@ -511,89 +693,114 @@ model WorkflowTask {
   assignedRole       RoleType?
   assignedUserId     String?
   status             TaskStatus       @default(PENDING)
+  decidedBy          String?
   actionDetails      Json?
+  dueAt              DateTime?
   completedAt        DateTime?
   createdAt          DateTime         @default(now())
 
   @@index([workflowInstanceId])
+  @@index([status, dueAt])
 }
 
+// ─────────────────────── Governance ───────────────────────
+
 model Proposal {
-  id          String         @id @default(uuid())
-  estateId    String
-  estate      Estate         @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  title       String
-  description String
-  status      ProposalStatus @default(OPEN)
-  quorum      Int            @default(2)
-  threshold   Int            @default(2)
-  votesFor    Int            @default(0)
-  votesAgainst Int           @default(0)
-  expiresAt   DateTime
-  executedAt  DateTime?
-  resolution  String?
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id            String         @id @default(uuid())
+  estateId      String
+  estate        Estate         @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  type          String         @default("GENERAL") // ACTIVATION_APPROVAL | ASSET_TRANSFER | GENERAL
+  refType       String?
+  refId         String?
+  title         String
+  description   String
+  status        ProposalStatus @default(OPEN)
+  // Snapshot of the governing policy at creation: votes are tied to it.
+  policyVersion Int
+  eligibleRoles Json
+  quorum        Int
+  threshold     Int
+  highImpact    Boolean        @default(false)
+  votesFor      Int            @default(0)
+  votesAgainst  Int            @default(0)
+  votesAbstain  Int            @default(0)
+  createdBy     String
+  expiresAt     DateTime
+  resolvedAt    DateTime?
+  executedAt    DateTime?
+  resolution    String?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
 
-  votes       Vote[]
+  votes Vote[]
 
-  @@index([estateId])
+  @@index([estateId, createdAt])
+  @@index([status, expiresAt])
 }
 
 model Vote {
-  id          String     @id @default(uuid())
-  proposalId  String
-  proposal    Proposal   @relation(fields: [proposalId], references: [id], onDelete: Cascade)
-  voterId     String
-  voter       User       @relation(fields: [voterId], references: [id])
-  choice      VoteChoice
-  status      VoteStatus @default(CAST)
-  weight      Int        @default(1)
-  stepUpToken String?
-  castAt      DateTime   @default(now())
+  id         String     @id @default(uuid())
+  proposalId String
+  proposal   Proposal   @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  voterId    String
+  voter      User       @relation(fields: [voterId], references: [id])
+  voterRole  RoleType
+  choice     VoteChoice
+  status     VoteStatus @default(CAST)
+  weight     Int        @default(1)
+  stepUp     Boolean    @default(false)
+  castAt     DateTime   @default(now())
 
   @@unique([proposalId, voterId])
-  @@index([proposalId])
   @@index([voterId])
 }
 
-model AccessGrant {
-  id           String       @id @default(uuid())
-  estateId     String
-  estate       Estate       @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  userId       String
-  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  resourceType String       // DOCUMENT, ASSET, WILL
-  resourceId   String
-  scope        String       // READ, DOWNLOAD
-  status       AccessStatus @default(ACTIVE)
-  reason       String?
-  expiresAt    DateTime
-  revokedAt    DateTime?
-  createdAt    DateTime     @default(now())
+// ─────────────────────── Controlled release ───────────────────────
 
+model AccessGrant {
+  id               String       @id @default(uuid())
+  estateId         String
+  estate           Estate       @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  userId           String
+  user             User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resourceType     String // DOCUMENT | ASSET | WILL_VERSION
+  resourceId       String
+  scope            String // READ | DOWNLOAD
+  status           AccessStatus @default(ACTIVE)
+  reason           String?
+  grantedBy        String?
+  activationCaseId String?
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime     @default(now())
+
+  // + partial unique index: one ACTIVE grant per (user, resource, scope).
   @@index([estateId])
-  @@index([userId])
+  @@index([userId, resourceType, resourceId])
+  @@index([status, expiresAt])
 }
 
+// ─────────────────────── Proof of life ───────────────────────
+
 model ProofOfLifeCycle {
-  id                String             @id @default(uuid())
-  estateId          String
-  estate            Estate             @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  testatorId        String
-  cycleNo           Int                @default(1)
-  intervalDays      Int                @default(90)
-  status            String             @default("ACTIVE") // ACTIVE, MISSED, ESCALATED, RESOLVED
-  lastCheckAt       DateTime?
-  nextCheckAt       DateTime
-  missedChecksCount Int                @default(0)
-  escalated         Boolean            @default(false)
-  createdAt         DateTime           @default(now())
-  updatedAt         DateTime           @updatedAt
+  id                 String    @id @default(uuid())
+  estateId           String    @unique
+  estate             Estate    @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  testatorId         String
+  intervalDays       Int       @default(90)
+  // PAUSED (no active will yet) | ACTIVE | DUE | REMINDER | UNDER_VERIFICATION
+  status             String    @default("PAUSED")
+  lastConfirmedAt    DateTime?
+  nextCheckAt        DateTime
+  missedChecksCount  Int       @default(0)
+  lastReminderAt     DateTime?
+  verificationCaseId String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
-  checks            ProofOfLifeCheck[]
+  checks ProofOfLifeCheck[]
 
-  @@index([estateId])
+  @@index([status, nextCheckAt])
 }
 
 model ProofOfLifeCheck {
@@ -602,70 +809,106 @@ model ProofOfLifeCheck {
   cycle       ProofOfLifeCycle @relation(fields: [cycleId], references: [id], onDelete: Cascade)
   scheduledAt DateTime
   respondedAt DateTime?
-  status      String           @default("PENDING") // PENDING, CONFIRMED, MISSED
+  status      String           @default("PENDING") // PENDING | CONFIRMED | MISSED
   channel     String           @default("EMAIL")
   createdAt   DateTime         @default(now())
 
-  @@index([cycleId])
+  @@index([cycleId, scheduledAt])
 }
+
+// ─────────────────────── Activation & inheritance ───────────────────────
 
 model ActivationCase {
-  id                 String           @id @default(uuid())
-  estateId           String
-  estate             Estate           @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  requesterId        String
-  reason             String
-  status             ActivationStatus @default(SUBMITTED)
-  evidenceRef        String?
-  gracePeriodEndsAt  DateTime?
-  submittedAt        DateTime         @default(now())
-  approvedAt         DateTime?
-  createdAt          DateTime         @default(now())
-  updatedAt          DateTime         @updatedAt
+  id                    String           @id @default(uuid())
+  estateId              String
+  estate                Estate           @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  willVersionId         String
+  requesterId           String
+  triggerSource         String // EXECUTOR | ADVOCATE | AUTHORITY_EVIDENCE | DOCUMENTARY_EVIDENCE
+  reason                String
+  status                ActivationStatus @default(EVIDENCE_PENDING)
+  verifiedBy            String?
+  verifiedAt            DateTime?
+  gracePeriodEndsAt     DateTime?
+  challengeWindowEndsAt DateTime?
+  challengedBy          String?
+  challengedAt          DateTime?
+  challengeReason       String?
+  proposalId            String?
+  approvedAt            DateTime?
+  releasedAt            DateTime?
+  closedAt              DateTime?
+  rejectionReason       String?
+  submittedAt           DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
 
-  @@index([estateId])
+  evidence Document[]
+
+  // + partial unique index: one open case per estate (see migration).
+  @@index([estateId, submittedAt])
+  @@index([status, gracePeriodEndsAt])
 }
+
+// ─────────────────────── Blockchain ───────────────────────
 
 model BlockchainAnchor {
-  id           String           @id @default(uuid())
-  estateId     String
-  estate       Estate           @relation(fields: [estateId], references: [id], onDelete: Cascade)
-  versionId    String
-  version      WillVersion      @relation(fields: [versionId], references: [id], onDelete: Cascade)
-  anchorType   String           // WILL_FINALIZATION, GOVERNANCE_PROOF, ATTESTATION
-  txHash       String?
-  blockNumber  BigInt?
-  status       BlockchainStatus @default(PENDING)
-  documentHash String
-  versionRef   String
-  confirmedAt  DateTime?
-  createdAt    DateTime         @default(now())
-  updatedAt    DateTime         @updatedAt
-
-  @@unique([versionId, anchorType])
-  @@index([estateId])
-  @@index([versionId])
-}
-
-model ChainTransaction {
   id              String           @id @default(uuid())
-  txHash          String           @unique
-  chainId         Int
-  from            String
-  to              String
-  operationType   String
+  estateId        String
+  estate          Estate           @relation(fields: [estateId], references: [id], onDelete: Cascade)
+  versionId       String
+  version         WillVersion      @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  anchorType      String // WILL_FINALIZATION
   status          BlockchainStatus @default(PENDING)
+  documentHash    String
+  versionRef      String
+  // "live" = real chain transaction, "simulated" = local development stand-in.
+  mode            String?
+  chainId         Int?
+  contractAddress String?
+  txHash          String?
   blockNumber     BigInt?
-  idempotencyKey  String?
-  metadata        Json?
+  attempts        Int              @default(0)
+  lastError       String?
+  submittedAt     DateTime?
+  confirmedAt     DateTime?
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
 
-  @@index([idempotencyKey])
+  @@unique([versionId, anchorType])
+  @@index([estateId])
+  @@index([status])
 }
 
+model ChainTransaction {
+  id             String           @id @default(uuid())
+  txHash         String           @unique
+  chainId        Int
+  mode           String // live | simulated
+  from           String
+  to             String
+  operationType  String
+  status         BlockchainStatus @default(PENDING)
+  blockNumber    BigInt?
+  idempotencyKey String
+  refType        String?
+  refId          String?
+  lastError      String?
+  metadata       Json?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@unique([idempotencyKey, operationType])
+  @@index([status])
+  @@index([refType, refId])
+}
+
+// ─────────────────────── Audit, notifications, ops ───────────────────────
+
+/// Append-only, hash-chained. `seq` gives a total order; UPDATE/DELETE are
+/// blocked by a database trigger (see migration).
 model AuditEvent {
   id            String   @id @default(uuid())
+  seq           BigInt   @unique @default(autoincrement())
   estateId      String?
   estate        Estate?  @relation(fields: [estateId], references: [id])
   actorId       String?
@@ -673,14 +916,14 @@ model AuditEvent {
   eventType     String
   resourceType  String
   resourceId    String
-  metadata      Json?
+  metadata      Json
   previousHash  String
   currentHash   String
   ipAddress     String?
   correlationId String?
-  createdAt     DateTime @default(now())
+  occurredAt    DateTime
 
-  @@index([estateId])
+  @@index([estateId, seq])
   @@index([actorId])
   @@index([eventType])
 }
@@ -691,16 +934,24 @@ model Notification {
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   estateId  String?
   estate    Estate?   @relation(fields: [estateId], references: [id])
-  type      String
+  type      String // INVITATION | ATTESTATION_REQUEST | VERSION_FINALIZED | ...
+  category  String    @default("SYSTEM")
+  priority  String    @default("NORMAL") // NORMAL | HIGH | CRITICAL
   channel   String    @default("EMAIL")
   subject   String
   message   String
-  status    String    @default("PENDING") // PENDING, SENT, FAILED
+  linkPath  String?
+  // Idempotency: the same business event never notifies a user twice.
+  dedupeKey String    @unique
+  status    String    @default("PENDING") // PENDING | SENT | FAILED
+  attempts  Int       @default(0)
+  lastError String?
   sentAt    DateTime?
+  readAt    DateTime?
   createdAt DateTime  @default(now())
 
-  @@index([userId])
-  @@index([estateId])
+  @@index([userId, createdAt])
+  @@index([status])
 }
 
 model SecurityEvent {
@@ -713,8 +964,9 @@ model SecurityEvent {
   metadata    Json?
   createdAt   DateTime         @default(now())
 
-  @@index([severity])
+  @@index([severity, createdAt])
   @@index([eventType])
+  @@index([userId])
 }
 
 model OutboxEvent {
@@ -725,20 +977,25 @@ model OutboxEvent {
   payload       Json
   status        OutboxStatus @default(PENDING)
   retryCount    Int          @default(0)
+  lastError     String?
   correlationId String?
   createdAt     DateTime     @default(now())
   processedAt   DateTime?
 
-  @@index([status])
+  @@index([status, createdAt])
 }
 
 model IdempotencyRecord {
-  id             String    @id @default(uuid())
+  id             String   @id @default(uuid())
   idempotencyKey String
   operationType  String
-  responseStatus Int
-  responseBody   Json
-  createdAt      DateTime  @default(now())
+  userId         String
+  requestHash    String
+  // IN_PROGRESS until the operation commits, then COMPLETED with the response.
+  status         String   @default("IN_PROGRESS")
+  responseStatus Int?
+  responseBody   Json?
+  createdAt      DateTime @default(now())
   expiresAt      DateTime
 
   @@unique([idempotencyKey, operationType])
